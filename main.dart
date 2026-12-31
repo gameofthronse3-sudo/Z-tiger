@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -57,6 +59,27 @@ List<Item> parseM3u(String text) {
       info = null;
     }
   }
+  return items;
+}
+
+List<Item> parseBytes(List<int> bytes) =>
+    parseM3u(utf8.decode(bytes, allowMalformed: true));
+
+File cacheFile(String url) => File(
+    '${Directory.systemTemp.path}/m3u_${base64Url.encode(utf8.encode(url)).hashCode}.m3u');
+
+Future<List<Item>> loadList(String url, {bool refresh = false}) async {
+  final file = cacheFile(url);
+  if (!refresh && await file.exists()) {
+    final cached = await compute(parseBytes, await file.readAsBytes());
+    if (cached.isNotEmpty) return cached;
+  }
+  final res =
+      await http.get(Uri.parse(url)).timeout(const Duration(seconds: 90));
+  if (res.statusCode != 200) throw Exception();
+  final items = await compute(parseBytes, res.bodyBytes);
+  if (items.isEmpty) throw Exception();
+  await file.writeAsBytes(res.bodyBytes);
   return items;
 }
 
@@ -132,16 +155,10 @@ class _SourcesPageState extends State<SourcesPage> {
   void message(String t) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
 
-  Future<void> open(Map<String, dynamic> s) async {
+  Future<void> open(Map<String, dynamic> s, {bool refresh = false}) async {
     setState(() => loading = true);
     try {
-      final res = await http
-          .get(Uri.parse(s['url'] as String))
-          .timeout(const Duration(seconds: 60));
-      if (res.statusCode != 200) throw Exception();
-      final items =
-          parseM3u(utf8.decode(res.bodyBytes, allowMalformed: true));
-      if (items.isEmpty) throw Exception();
+      final items = await loadList(s['url'] as String, refresh: refresh);
       if (!mounted) return;
       Navigator.push(context,
           MaterialPageRoute(builder: (_) => HomePage(items: items)));
@@ -163,13 +180,20 @@ class _SourcesPageState extends State<SourcesPage> {
                     child: ListTile(
                       title: Text(s['name'] as String),
                       onTap: () => open(s),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.delete_outline),
-                        onPressed: () {
-                          setState(() => sources.remove(s));
-                          save();
-                        },
-                      ),
+                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(
+                          tooltip: 'تحديث القائمة',
+                          icon: const Icon(Icons.refresh),
+                          onPressed: () => open(s, refresh: true),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () {
+                            setState(() => sources.remove(s));
+                            save();
+                          },
+                        ),
+                      ]),
                     ),
                   ),
                 TextField(
@@ -247,7 +271,34 @@ class ListPage extends StatefulWidget {
 }
 
 class _ListPageState extends State<ListPage> {
+  static const favGroup = '★ المفضلة';
+  final groups = <String, List<Item>>{};
+  Set<String> favs = {};
   String query = '';
+  String selected = favGroup;
+
+  @override
+  void initState() {
+    super.initState();
+    for (final i in widget.items) {
+      groups.putIfAbsent(i.group.isEmpty ? 'بدون باقة' : i.group, () => [])
+          .add(i);
+    }
+    if (groups.isNotEmpty) selected = groups.keys.first;
+    SharedPreferences.getInstance().then((p) {
+      if (mounted) {
+        setState(() => favs = (p.getStringList('favs') ?? []).toSet());
+      }
+    });
+  }
+
+  Future<void> toggleFav(Item i) async {
+    setState(() {
+      if (!favs.remove(i.url)) favs.add(i.url);
+    });
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList('favs', favs.toList());
+  }
 
   void play(Item i) => Navigator.push(
       context, MaterialPageRoute(builder: (_) => PlayerPage(item: i)));
@@ -256,53 +307,114 @@ class _ListPageState extends State<ListPage> {
       ? const Icon(Icons.tv, color: gold)
       : Image.network(i.logo,
           fit: BoxFit.contain,
+          cacheWidth: 200,
           errorBuilder: (_, __, ___) => const Icon(Icons.tv, color: gold));
+
+  Widget star(Item i) => IconButton(
+        visualDensity: VisualDensity.compact,
+        icon: Icon(favs.contains(i.url) ? Icons.star : Icons.star_border,
+            color: gold, size: 20),
+        onPressed: () => toggleFav(i),
+      );
 
   @override
   Widget build(BuildContext context) {
-    final list = widget.items
-        .where((i) => i.name.toLowerCase().contains(query.toLowerCase()))
-        .toList();
-    return page(
-      widget.title,
-      color: widget.color,
-      Column(children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: TextField(
-              decoration: const InputDecoration(hintText: 'بحث'),
-              onChanged: (v) => setState(() => query = v)),
+    final q = query.toLowerCase();
+    final List<Item> list = q.isNotEmpty
+        ? widget.items.where((i) => i.name.toLowerCase().contains(q)).toList()
+        : selected == favGroup
+            ? widget.items.where((i) => favs.contains(i.url)).toList()
+            : groups[selected] ?? [];
+    final names = [favGroup, ...groups.keys];
+    return Scaffold(
+      appBar: AppBar(
+        toolbarHeight: 44,
+        backgroundColor: Colors.black,
+        shape: Border(bottom: BorderSide(color: widget.color, width: 3)),
+        title: TextField(
+          style: const TextStyle(fontSize: 15),
+          decoration: InputDecoration(
+              isDense: true,
+              border: InputBorder.none,
+              icon: const Icon(Icons.search, color: gold),
+              hintText: 'ابحث في ${widget.title}'),
+          onChanged: (v) => setState(() => query = v),
         ),
-        Expanded(
-          child: widget.grid
-              ? GridView.builder(
-                  padding: const EdgeInsets.all(12),
-                  gridDelegate:
-                      const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 160, childAspectRatio: .75),
-                  itemCount: list.length,
-                  itemBuilder: (_, n) => Card(
-                    child: InkWell(
+      ),
+      body: SafeArea(
+        child: Row(children: [
+          SizedBox(
+            width: 190,
+            child: ListView.builder(
+              itemCount: names.length,
+              itemExtent: 36,
+              itemBuilder: (_, n) => InkWell(
+                onTap: () => setState(() => selected = names[n]),
+                child: Container(
+                  alignment: AlignmentDirectional.centerStart,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  color: names[n] == selected
+                      ? widget.color.withAlpha(120)
+                      : null,
+                  child: Text(names[n],
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13)),
+                ),
+              ),
+            ),
+          ),
+          const VerticalDivider(width: 1),
+          Expanded(
+            child: widget.grid
+                ? GridView.builder(
+                    padding: const EdgeInsets.all(6),
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 115, childAspectRatio: .62),
+                    itemCount: list.length,
+                    itemBuilder: (_, n) => Card(
+                      margin: const EdgeInsets.all(3),
+                      child: InkWell(
+                        onTap: () => play(list[n]),
+                        child: Column(children: [
+                          Expanded(
+                              child: Stack(fit: StackFit.expand, children: [
+                            logo(list[n]),
+                            Align(
+                                alignment: Alignment.topRight,
+                                child: star(list[n])),
+                          ])),
+                          Text(list[n].name,
+                              maxLines: 2,
+                              textAlign: TextAlign.center,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11)),
+                        ]),
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    itemCount: list.length,
+                    itemExtent: 36,
+                    itemBuilder: (_, n) => InkWell(
                       onTap: () => play(list[n]),
-                      child: Column(children: [
-                        Expanded(child: logo(list[n])),
-                        Text(list[n].name,
-                            maxLines: 2, overflow: TextOverflow.ellipsis),
+                      child: Row(children: [
+                        const SizedBox(width: 8),
+                        SizedBox(width: 32, height: 28, child: logo(list[n])),
+                        const SizedBox(width: 8),
+                        Expanded(
+                            child: Text(list[n].name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13))),
+                        star(list[n]),
                       ]),
                     ),
                   ),
-                )
-              : ListView.builder(
-                  itemCount: list.length,
-                  itemBuilder: (_, n) => ListTile(
-                    leading: SizedBox(width: 48, child: logo(list[n])),
-                    title: Text(list[n].name),
-                    subtitle: Text(list[n].group),
-                    onTap: () => play(list[n]),
-                  ),
-                ),
-        ),
-      ]),
+          ),
+        ]),
+      ),
     );
   }
 }
@@ -317,23 +429,66 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   late final player = Player();
   late final controller = VideoController(player);
+  BoxFit fit = BoxFit.contain;
 
   @override
   void initState() {
     super.initState();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     player.open(Media(widget.item.url));
   }
 
   @override
   void dispose() {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     player.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
-            backgroundColor: Colors.black, title: Text(widget.item.name)),
-        body: Center(child: Video(controller: controller)),
-      );
+  Widget build(BuildContext context) {
+    final live = widget.item.type == 'live';
+    final theme = MaterialVideoControlsThemeData(
+      seekGesture: !live,
+      volumeGesture: true,
+      brightnessGesture: true,
+      displaySeekBar: !live,
+      seekBarHeight: 5,
+      seekBarThumbSize: 18,
+      seekBarMargin: const EdgeInsets.fromLTRB(24, 0, 24, 70),
+      bottomButtonBarMargin: const EdgeInsets.fromLTRB(24, 0, 24, 30),
+      bottomButtonBar:
+          live ? const [] : const [MaterialPositionIndicator()],
+      topButtonBar: [
+        MaterialCustomButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: () => Navigator.pop(context)),
+        Expanded(
+            child: Text(widget.item.name,
+                maxLines: 1, overflow: TextOverflow.ellipsis)),
+        MaterialCustomButton(
+          icon: const Icon(Icons.aspect_ratio),
+          onPressed: () => setState(() => fit =
+              fit == BoxFit.contain
+                  ? BoxFit.cover
+                  : fit == BoxFit.cover
+                      ? BoxFit.fill
+                      : BoxFit.contain),
+        ),
+      ],
+    );
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Directionality(
+        textDirection: TextDirection.ltr,
+        child: MaterialVideoControlsTheme(
+          normal: theme,
+          fullscreen: theme,
+          child: SizedBox.expand(
+              child: Video(
+                  key: ValueKey(fit), controller: controller, fit: fit)),
+        ),
+      ),
+    );
+  }
 }
