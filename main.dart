@@ -87,19 +87,36 @@ String fullUrl(String url) {
   }).toString();
 }
 
-Future<List<Item>> loadList(String link, {bool refresh = false}) async {
+Future<List<Item>> loadList(String link,
+    {bool refresh = false, void Function(String)? onProgress}) async {
   final url = fullUrl(link);
   final file = cacheFile(url);
   if (!refresh && await file.exists()) {
     final cached = await compute(parseBytes, await file.readAsBytes());
     if (cached.isNotEmpty) return cached;
   }
-  final res =
-      await http.get(Uri.parse(url)).timeout(const Duration(seconds: 90));
-  if (res.statusCode != 200) throw Exception();
-  final items = await compute(parseBytes, res.bodyBytes);
+  final client = http.Client();
+  final bytes = <int>[];
+  try {
+    final res = await client
+        .send(http.Request('GET', Uri.parse(url)))
+        .timeout(const Duration(seconds: 90));
+    if (res.statusCode != 200) throw Exception();
+    final total = res.contentLength ?? 0;
+    await for (final chunk
+        in res.stream.timeout(const Duration(seconds: 90))) {
+      bytes.addAll(chunk);
+      onProgress?.call(total > 0
+          ? '${(bytes.length * 100 / total).clamp(0, 100).floor()}%'
+          : 'تم تحميل ${(bytes.length / 1048576).toStringAsFixed(1)} MB');
+    }
+  } finally {
+    client.close();
+  }
+  onProgress?.call('جاري ترتيب القنوات…');
+  final items = await compute(parseBytes, bytes);
   if (items.isEmpty) throw Exception();
-  await file.writeAsBytes(res.bodyBytes);
+  await file.writeAsBytes(bytes);
   return items;
 }
 
@@ -129,6 +146,7 @@ class _SourcesPageState extends State<SourcesPage> {
   List<Map<String, dynamic>> sources = [];
   String deviceId = '';
   bool loading = false;
+  final progress = ValueNotifier<String>('');
 
   @override
   void initState() {
@@ -218,9 +236,11 @@ class _SourcesPageState extends State<SourcesPage> {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
 
   Future<void> open(Map<String, dynamic> s, {bool refresh = false}) async {
+    progress.value = 'جاري الاتصال…';
     setState(() => loading = true);
     try {
-      final items = await loadList(s['url'] as String, refresh: refresh);
+      final items = await loadList(s['url'] as String,
+          refresh: refresh, onProgress: (t) => progress.value = t);
       if (!mounted) return;
       Navigator.push(context,
           MaterialPageRoute(builder: (_) => HomePage(items: items)));
@@ -235,7 +255,15 @@ class _SourcesPageState extends State<SourcesPage> {
   Widget build(BuildContext context) => page(
         'Z Tiger · قوائم M3U',
         loading
-            ? const Center(child: CircularProgressIndicator(color: gold))
+            ? Center(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const BouncingDots(),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<String>(
+                    valueListenable: progress,
+                    builder: (_, t, __) =>
+                        Text(t, style: const TextStyle(fontSize: 18))),
+              ]))
             : SingleChildScrollView(
                 padding: const EdgeInsets.all(16),
                 child: Column(children: [
@@ -284,38 +312,67 @@ class HomePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget section(String title, String type, Color color) => Expanded(
-          child: Padding(
-            padding: const EdgeInsets.all(8),
-            child: InkWell(
-              onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (_) => ListPage(
-                          title: title,
-                          color: color,
-                          grid: type != 'live',
-                          items: items
-                              .where((i) => i.type == type)
-                              .toList()))),
-              child: Container(
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: const Color(0xFF17140E),
-                  border: Border(bottom: BorderSide(color: color, width: 8)),
-                ),
-                child: Text(title, style: const TextStyle(fontSize: 30)),
-              ),
+    final episode =
+        RegExp(r'\s*(S\d+\s*E\d+|S\d+\b|E\d+\b).*$', caseSensitive: false);
+    Widget section(
+        String title, String type, Color color, IconData icon, String unit) {
+      final list = items.where((i) => i.type == type).toList();
+      final count = type == 'series'
+          ? list.map((i) => i.name.replaceAll(episode, '')).toSet().length
+          : list.length;
+      return SizedBox(
+        width: 180,
+        height: 190,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                  builder: (_) => ListPage(
+                      title: title,
+                      color: color,
+                      grid: type != 'live',
+                      items: list))),
+          child: Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [color.withAlpha(110), const Color(0xFF17140E)]),
+              border: Border.all(color: color, width: 2),
+              borderRadius: BorderRadius.circular(18),
             ),
+            child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(icon, size: 72, color: Colors.white),
+                  const SizedBox(height: 8),
+                  Text(title, style: const TextStyle(fontSize: 22)),
+                  Text('$count $unit',
+                      style: const TextStyle(fontSize: 14, color: gold)),
+                ]),
           ),
-        );
+        ),
+      );
+    }
+
     return page(
         'Z Tiger',
-        Row(children: [
-          section('المباشر', 'live', const Color(0xFFC8102E)),
-          section('الأفلام', 'movie', const Color(0xFF1F5FD1)),
-          section('المسلسلات', 'series', const Color(0xFF138A5E)),
-        ]));
+        Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              section('المباشر', 'live', const Color(0xFFC8102E), Icons.live_tv,
+                  'قناة'),
+              const SizedBox(width: 16),
+              section('الأفلام', 'movie', const Color(0xFF1F5FD1),
+                  Icons.local_movies, 'فيلم'),
+              const SizedBox(width: 16),
+              section('المسلسلات', 'series', const Color(0xFF138A5E),
+                  Icons.video_library, 'مسلسل'),
+            ]),
+          ),
+        ));
   }
 }
 
@@ -514,9 +571,50 @@ class _PlayerPageState extends State<PlayerPage> {
         ]),
       );
 
-  void setVolume(double v) {
-    volume = v.clamp(0, 100).toDouble();
-    player.setVolume(volume);
+  Future<void> setVolume(double v) async {
+    volume = v.clamp(0, 130).toDouble();
+    await player.setVolume(volume);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          duration: const Duration(seconds: 1),
+          content: Text('الصوت ${volume.round()}%',
+              textAlign: TextAlign.center)));
+  }
+
+  String trackName(String id, String? title, String? language) =>
+      id == 'no' ? 'إيقاف' : id == 'auto' ? 'تلقائي' : title ?? language ?? id;
+
+  Future<void> chooseTracks() async {
+    final tracks = player.state.tracks;
+    await showDialog(
+      context: context,
+      builder: (c) => SimpleDialog(title: const Text('الترجمة والصوت'), children: [
+        const Padding(padding: EdgeInsets.all(8), child: Text('الترجمة')),
+        for (final t in tracks.subtitle)
+          SimpleDialogOption(
+            child: Text(trackName(t.id, t.title, t.language)),
+            onPressed: () {
+              player.setSubtitleTrack(t);
+              Navigator.pop(c);
+            },
+          ),
+        if (tracks.subtitle.length <= 2)
+          const Padding(
+              padding: EdgeInsets.all(8),
+              child: Text('لا توجد ترجمة داخل هذا الفيديو')),
+        const Padding(padding: EdgeInsets.all(8), child: Text('الصوت')),
+        for (final t in tracks.audio)
+          SimpleDialogOption(
+            child: Text(trackName(t.id, t.title, t.language)),
+            onPressed: () {
+              player.setAudioTrack(t);
+              Navigator.pop(c);
+            },
+          ),
+      ]),
+    );
   }
 
   @override
@@ -554,6 +652,8 @@ class _PlayerPageState extends State<PlayerPage> {
         Expanded(
             child: Text(widget.item.name,
                 maxLines: 1, overflow: TextOverflow.ellipsis)),
+        MaterialCustomButton(
+            icon: const Icon(Icons.subtitles), onPressed: chooseTracks),
         FavButton(url: widget.item.url),
         MaterialCustomButton(
           icon: const Icon(Icons.aspect_ratio),
@@ -594,8 +694,8 @@ class _PlayerPageState extends State<PlayerPage> {
               bottom: 0,
               child: Center(
                   child: sideButtons(Icons.volume_up, Icons.volume_down,
-                      () => setVolume(volume + 10),
-                      () => setVolume(volume - 10))),
+                      () => setVolume(volume + 20),
+                      () => setVolume(volume - 20))),
             ),
           ]),
         ),
@@ -637,5 +737,53 @@ class _FavButtonState extends State<FavButton> {
   Widget build(BuildContext context) => IconButton(
         icon: Icon(fav ? Icons.star : Icons.star_border, color: gold),
         onPressed: toggle,
+      );
+}
+
+class BouncingDots extends StatefulWidget {
+  const BouncingDots({super.key});
+  @override
+  State<BouncingDots> createState() => _BouncingDotsState();
+}
+
+class _BouncingDotsState extends State<BouncingDots>
+    with SingleTickerProviderStateMixin {
+  static const colors = [
+    Color(0xFFC8102E),
+    gold,
+    Color(0xFF1F5FD1),
+    Color(0xFF138A5E),
+    Colors.white,
+  ];
+  late final anim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1100))
+    ..repeat();
+
+  @override
+  void dispose() {
+    anim.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        height: 50,
+        child: AnimatedBuilder(
+          animation: anim,
+          builder: (_, __) => Row(mainAxisSize: MainAxisSize.min, children: [
+            for (var i = 0; i < 5; i++)
+              Transform.translate(
+                offset:
+                    Offset(0, -12 * sin((anim.value - i * .12) * 2 * pi)),
+                child: Container(
+                  width: 16,
+                  height: 16,
+                  margin: const EdgeInsets.symmetric(horizontal: 6),
+                  decoration:
+                      BoxDecoration(color: colors[i], shape: BoxShape.circle),
+                ),
+              ),
+          ]),
+        ),
       );
 }
