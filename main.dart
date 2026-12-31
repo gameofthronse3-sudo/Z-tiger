@@ -45,17 +45,26 @@ class Item {
 List<Item> parseM3u(String text) {
   final items = <Item>[];
   String? info;
+  var extGroup = '';
   for (final raw in const LineSplitter().convert(text)) {
     final line = raw.trim();
     if (line.startsWith('#EXTINF')) {
       info = line;
+      extGroup = '';
+    } else if (line.startsWith('#EXTGRP:')) {
+      extGroup = line.substring(8).trim();
     } else if (line.isNotEmpty && !line.startsWith('#') && info != null) {
-      String attr(String k) =>
-          RegExp('$k="([^"]*)"').firstMatch(info!)?.group(1) ?? '';
+      String attr(String k) {
+        final a = RegExp('$k=(?:"([^"]*)"|([^\\s",]+))', caseSensitive: false)
+            .firstMatch(info!);
+        return (a?.group(1) ?? a?.group(2) ?? '').trim();
+      }
       // the name follows the first comma that is outside quotes
       final m = RegExp(r'^(?:[^,"]|"[^"]*")*,(.*)$').firstMatch(info);
-      items.add(Item(m?.group(1)?.trim() ?? line, line, attr('group-title'),
-          attr('tvg-logo')));
+      items.add(Item(m?.group(1)?.trim() ?? line, line, attr('group-title').isEmpty
+          ? extGroup
+          : attr('group-title'),
+          attr('tvg-logo').isEmpty ? attr('logo') : attr('tvg-logo')));
       info = null;
     }
   }
@@ -68,7 +77,18 @@ List<Item> parseBytes(List<int> bytes) =>
 File cacheFile(String url) => File(
     '${Directory.systemTemp.path}/m3u_${base64Url.encode(utf8.encode(url)).hashCode}.m3u');
 
-Future<List<Item>> loadList(String url, {bool refresh = false}) async {
+// Xtream links: the "m3u_plus" type carries groups and posters
+String fullUrl(String url) {
+  final u = Uri.tryParse(url);
+  if (u == null || !u.path.endsWith('get.php')) return url;
+  return u.replace(queryParameters: {
+    ...u.queryParameters,
+    'type': 'm3u_plus'
+  }).toString();
+}
+
+Future<List<Item>> loadList(String link, {bool refresh = false}) async {
+  final url = fullUrl(link);
   final file = cacheFile(url);
   if (!refresh && await file.exists()) {
     final cached = await compute(parseBytes, await file.readAsBytes());
@@ -141,16 +161,58 @@ class _SourcesPageState extends State<SourcesPage> {
   }
 
   Future<void> add() async {
-    if (name.text.trim().isEmpty || !url.text.trim().startsWith('http')) {
-      message('اكتب اسماً ورابطاً يبدأ بـ http');
-      return;
-    }
-    setState(() => sources.add(
-        {'name': name.text.trim(), 'url': url.text.trim()}));
-    await save();
-    name.clear();
-    url.clear();
+    await showDialog(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('إضافة قائمة M3U'),
+        content: SizedBox(
+          width: 480,
+          child: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(
+                  controller: name,
+                  decoration: const InputDecoration(labelText: 'اسم القائمة')),
+              TextField(
+                  controller: url,
+                  textDirection: TextDirection.ltr,
+                  decoration: const InputDecoration(labelText: 'رابط M3U')),
+            ]),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c), child: const Text('إلغاء')),
+          FilledButton(
+            child: const Text('إضافة'),
+            onPressed: () async {
+              if (name.text.trim().isEmpty ||
+                  !url.text.trim().startsWith('http')) {
+                message('اكتب اسماً ورابطاً يبدأ بـ http');
+                return;
+              }
+              setState(() => sources.add(
+                  {'name': name.text.trim(), 'url': url.text.trim()}));
+              await save();
+              name.clear();
+              url.clear();
+              if (c.mounted) Navigator.pop(c);
+            },
+          ),
+        ],
+      ),
+    );
   }
+
+  Widget square(Widget child, VoidCallback onTap) => SizedBox(
+        width: 150,
+        height: 150,
+        child: Card(
+          shape: RoundedRectangleBorder(
+              side: const BorderSide(color: gold),
+              borderRadius: BorderRadius.circular(16)),
+          child: InkWell(onTap: onTap, child: child),
+        ),
+      );
 
   void message(String t) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
@@ -174,43 +236,45 @@ class _SourcesPageState extends State<SourcesPage> {
         'Z Tiger · قوائم M3U',
         loading
             ? const Center(child: CircularProgressIndicator(color: gold))
-            : ListView(padding: const EdgeInsets.all(16), children: [
-                for (final s in sources)
-                  Card(
-                    child: ListTile(
-                      title: Text(s['name'] as String),
-                      onTap: () => open(s),
-                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                        IconButton(
-                          tooltip: 'تحديث القائمة',
-                          icon: const Icon(Icons.refresh),
-                          onPressed: () => open(s, refresh: true),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.delete_outline),
-                          onPressed: () {
-                            setState(() => sources.remove(s));
-                            save();
-                          },
-                        ),
-                      ]),
-                    ),
-                  ),
-                TextField(
-                    controller: name,
-                    decoration:
-                        const InputDecoration(labelText: 'اسم القائمة')),
-                TextField(
-                    controller: url,
-                    textDirection: TextDirection.ltr,
-                    decoration:
-                        const InputDecoration(labelText: 'رابط M3U')),
-                const SizedBox(height: 12),
-                FilledButton(
-                    onPressed: add, child: const Text('إضافة القائمة')),
-                const SizedBox(height: 12),
-                Text('معرّف الجهاز: $deviceId', textAlign: TextAlign.center),
-              ]),
+            : SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: Column(children: [
+                  Wrap(spacing: 12, runSpacing: 12, children: [
+                    for (final s in sources)
+                      square(
+                        Column(children: [
+                          Expanded(
+                              child: Center(
+                                  child: Text(s['name'] as String,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(fontSize: 20)))),
+                          Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.refresh),
+                                  onPressed: () => open(s, refresh: true),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.delete_outline),
+                                  onPressed: () {
+                                    setState(() => sources.remove(s));
+                                    save();
+                                  },
+                                ),
+                              ]),
+                        ]),
+                        () => open(s),
+                      ),
+                    square(
+                        const Center(
+                            child: Icon(Icons.add, size: 64, color: gold)),
+                        add),
+                  ]),
+                  const SizedBox(height: 16),
+                  Text('معرّف الجهاز: $deviceId'),
+                ]),
+              ),
       );
 }
 
@@ -300,14 +364,21 @@ class _ListPageState extends State<ListPage> {
     await p.setStringList('favs', favs.toList());
   }
 
-  void play(Item i) => Navigator.push(
-      context, MaterialPageRoute(builder: (_) => PlayerPage(item: i)));
+  Future<void> play(Item i) async {
+    await Navigator.push(
+        context, MaterialPageRoute(builder: (_) => PlayerPage(item: i)));
+    final p = await SharedPreferences.getInstance();
+    if (mounted) {
+      setState(() => favs = (p.getStringList('favs') ?? []).toSet());
+    }
+  }
 
   Widget logo(Item i) => i.logo.isEmpty
       ? const Icon(Icons.tv, color: gold)
       : Image.network(i.logo,
           fit: BoxFit.contain,
           cacheWidth: 200,
+          headers: const {'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20'},
           errorBuilder: (_, __, ___) => const Icon(Icons.tv, color: gold));
 
   Widget star(Item i) => IconButton(
@@ -430,6 +501,23 @@ class _PlayerPageState extends State<PlayerPage> {
   late final player = Player();
   late final controller = VideoController(player);
   BoxFit fit = BoxFit.contain;
+  double volume = 100, dim = 0;
+
+  Widget sideButtons(IconData up, IconData down, VoidCallback plus,
+          VoidCallback minus) =>
+      Container(
+        decoration: BoxDecoration(
+            color: Colors.black38, borderRadius: BorderRadius.circular(24)),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          IconButton(icon: Icon(up), onPressed: plus),
+          IconButton(icon: Icon(down), onPressed: minus),
+        ]),
+      );
+
+  void setVolume(double v) {
+    volume = v.clamp(0, 100).toDouble();
+    player.setVolume(volume);
+  }
 
   @override
   void initState() {
@@ -466,6 +554,7 @@ class _PlayerPageState extends State<PlayerPage> {
         Expanded(
             child: Text(widget.item.name,
                 maxLines: 1, overflow: TextOverflow.ellipsis)),
+        FavButton(url: widget.item.url),
         MaterialCustomButton(
           icon: const Icon(Icons.aspect_ratio),
           onPressed: () => setState(() => fit =
@@ -484,11 +573,69 @@ class _PlayerPageState extends State<PlayerPage> {
         child: MaterialVideoControlsTheme(
           normal: theme,
           fullscreen: theme,
-          child: SizedBox.expand(
-              child: Video(
-                  key: ValueKey(fit), controller: controller, fit: fit)),
+          child: Stack(fit: StackFit.expand, children: [
+            Video(key: ValueKey(fit), controller: controller, fit: fit),
+            IgnorePointer(
+                child: ColoredBox(color: Colors.black.withAlpha(dim.round()))),
+            Positioned(
+              left: 8,
+              top: 0,
+              bottom: 0,
+              child: Center(
+                  child: sideButtons(
+                      Icons.brightness_high,
+                      Icons.brightness_low,
+                      () => setState(() => dim = max(0.0, dim - 30)),
+                      () => setState(() => dim = min(180.0, dim + 30)))),
+            ),
+            Positioned(
+              right: 8,
+              top: 0,
+              bottom: 0,
+              child: Center(
+                  child: sideButtons(Icons.volume_up, Icons.volume_down,
+                      () => setVolume(volume + 10),
+                      () => setVolume(volume - 10))),
+            ),
+          ]),
         ),
       ),
     );
   }
+}
+
+class FavButton extends StatefulWidget {
+  const FavButton({super.key, required this.url});
+  final String url;
+  @override
+  State<FavButton> createState() => _FavButtonState();
+}
+
+class _FavButtonState extends State<FavButton> {
+  bool fav = false;
+
+  @override
+  void initState() {
+    super.initState();
+    SharedPreferences.getInstance().then((p) {
+      if (mounted) {
+        setState(() =>
+            fav = (p.getStringList('favs') ?? []).contains(widget.url));
+      }
+    });
+  }
+
+  Future<void> toggle() async {
+    final p = await SharedPreferences.getInstance();
+    final favs = (p.getStringList('favs') ?? []).toSet();
+    if (!favs.remove(widget.url)) favs.add(widget.url);
+    await p.setStringList('favs', favs.toList());
+    if (mounted) setState(() => fav = favs.contains(widget.url));
+  }
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        icon: Icon(fav ? Icons.star : Icons.star_border, color: gold),
+        onPressed: toggle,
+      );
 }
